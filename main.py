@@ -353,6 +353,9 @@ class YouLaiYouWang(Star):
                 )
                 if lease is False or not self.current(turn):
                     return
+                chance = self.companions.follow_up_probability(peers, origin)
+                if chance < 1.0 and random.random() >= chance:
+                    return
                 provider = await self.context.get_current_chat_provider_id(origin)
                 if not self.current(turn):
                     return

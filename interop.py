@@ -5,13 +5,33 @@ import uuid
 
 from astrbot.core.star.session_plugin_manager import SessionPluginManager
 
-ROLES = (
+TIMING_ROLES = (
     "self_cognition",
     "self_amusement",
     "daily_routine",
     "play_together",
 )
 ROLE = "you_lai_you_wang"
+MOOD_ROLE = "short_term_mood"
+MORE_LIKELY = (
+    "joy",
+    "affection",
+    "curiosity",
+    "playfulness",
+    "mischief",
+    "anticipation",
+    "longing",
+    "amusement",
+    "absorption",
+)
+LESS_LIKELY = (
+    "fatigue",
+    "sadness",
+    "anxiety",
+    "hesitation",
+    "irritability",
+    "awkwardness",
+)
 
 
 class Companions:
@@ -22,8 +42,9 @@ class Companions:
         if not self.config.get("interop_enabled", True):
             return {}
         allowed = self.context.get_config(umo=origin).get("plugin_set", ["*"])
+        roles = (*TIMING_ROLES, MOOD_ROLE) if self.mood_influence else TIMING_ROLES
         peers = {}
-        for role in ROLES:
+        for role in roles:
             name = "astrbot_plugin_" + role
             star = self.context.get_registered_star(name)
             peer = star.star_cls if star and star.activated else None
@@ -42,6 +63,24 @@ class Companions:
                 peers[role] = peer
         return peers
 
+    @property
+    def mood_influence(self):
+        return max(0, min(100, self.config.get("mood_influence_percent", 50))) / 100
+
+    def follow_up_probability(self, peers, origin):
+        strength = self.mood_influence
+        snapshot = getattr(peers.get(MOOD_ROLE), "companion_snapshot", None)
+        if not strength or not snapshot:
+            return 1.0
+        try:
+            levels = snapshot(origin)["levels"]
+            eager = max(levels.get(name, 0.0) for name in MORE_LIKELY)
+            reserved = max(levels.get(name, 0.0) for name in LESS_LIKELY)
+            # The strongest cues on each side balance mixed moods.
+            return 1.0 - strength * (1.0 - eager + reserved) / 2
+        except Exception:
+            return 1.0
+
     @staticmethod
     def playing(peers, origin):
         snapshot_for = getattr(peers.get("play_together"), "companion_snapshot", None)
@@ -57,7 +96,12 @@ class Companions:
     def claim(self, peers, origin, quiet_since, time_left):
         if self.playing(peers, origin):
             return False
-        state = getattr(self.context, "_w1_companion_v1", None) if peers else None
+        coordinates_timing = any(role in peers for role in TIMING_ROLES)
+        state = (
+            getattr(self.context, "_w1_companion_v1", None)
+            if coordinates_timing
+            else None
+        )
         if not state:
             return None
         now = time.monotonic()

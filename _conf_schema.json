@@ -45,9 +45,16 @@
     "hint": "选择要启用的群聊，留空则群聊不主动续聊。"
   },
   "interop_enabled": {
-    "description": "与陪伴插件错开发言",
+    "description": "联动陪伴插件",
     "type": "bool",
     "default": true,
-    "hint": "当前会话在玩游戏，或其他配套插件正在安排主动消息时，跳过本轮续聊。"
+    "hint": "与游戏和其他后台发言错开，有短期共享情绪时按下方设置调整接话概率。"
+  },
+  "mood_influence_percent": {
+    "description": "短期情绪对接话概率的影响强度（%）",
+    "type": "int",
+    "default": 50,
+    "slider": {"min": 0, "max": 100, "step": 1},
+    "hint": "仅在启用联动且当前会话启用了短期共享情绪时生效。好奇、期待等增加接话机会，疲惫、犹豫等减少机会。0 关闭情绪影响，抽中后仍由 AI 决定要不要说。"
   }
 }
