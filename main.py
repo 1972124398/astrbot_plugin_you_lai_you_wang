@@ -3,6 +3,7 @@
 import asyncio
 import json
 import random
+import sys
 import time
 from copy import deepcopy
 from dataclasses import dataclass
@@ -14,10 +15,12 @@ from astrbot.api.platform import MessageType
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star
 from astrbot.core.astr_main_agent_resources import CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT
+from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.star.session_llm_manager import SessionServiceManager
 from astrbot.core.star.session_plugin_manager import SessionPluginManager
 from astrbot.core.utils.session_lock import session_lock_manager
 
+from .delivery import send_follow_up
 from .interop import Companions
 
 NAME = "astrbot_plugin_you_lai_you_wang"
@@ -47,12 +50,16 @@ class Pacing:
             ),
         )
 
-    def wait_range(self, elapsed: float) -> tuple[float, float] | None:
+    def wait_range(
+        self, elapsed: float, since_request: float
+    ) -> tuple[float, float] | None:
         earliest = max(0.0, self.min_gap_seconds - elapsed)
-        # Leave part of each interval for the model.
-        latest = (self.max_wait_seconds - elapsed) * 0.8
-        if latest < earliest:
+        remaining = self.max_wait_seconds - elapsed
+        if remaining <= earliest:
             return None
+        # Leave time to generate, and approach the previous request's cache window when possible.
+        cache_left = self.max_wait_seconds - since_request
+        latest = max(earliest, min(remaining * 0.8, cache_left * 0.95))
         return earliest, latest
 
 
@@ -63,9 +70,11 @@ class Turn:
     cid: str
     persona_id: str | None
     use_default_prompt: bool
-    ready: bool = False
+    last_request: float
+    provider_id: str = ""
+    model: str = ""
     task: asyncio.Task | None = None
-    sending: bool = False
+    committing: bool = False
 
 
 def human_message(event: AstrMessageEvent) -> bool:
@@ -110,7 +119,7 @@ class PendingChat(filter.CustomFilter):
     @classmethod
     def cancel(cls, channel):
         turn = cls.turns.pop(channel, None)
-        if turn and turn.task and not turn.sending:
+        if turn and turn.task and not turn.committing:
             turn.task.cancel()
 
 
@@ -203,23 +212,38 @@ class YouLaiYouWang(Star):
             request.conversation.cid,
             event.get_extra("_trace_persona_id"),
             event.get_extra("enable_default_system_prompt") is not False,
+            asyncio.get_running_loop().time(),
         )
         self.turns[channel] = turn
         event.set_extra(TURN, turn)
 
     @filter.on_agent_done(priority=-1200)
     async def mark_reply(
-        self, event: AstrMessageEvent, _run_context, response: LLMResponse | None
+        self, event: AstrMessageEvent, run_context, response: LLMResponse | None
     ):
-        if turn := event.get_extra(TURN):
-            turn.ready = bool(
-                response
-                and response.role == "assistant"
-                and response.completion_text.strip()
-                and not response.tools_call_name
-                and not event.is_stopped()
-                and not event.get_extra("agent_stop_requested")
-            )
+        turn = event.get_extra(TURN)
+        if (
+            not turn
+            or not response
+            or response.role != "assistant"
+            or not response.completion_text.strip()
+            or response.tools_call_name
+            or event.is_stopped()
+            or event.get_extra("agent_stop_requested")
+        ):
+            return
+        # The agent hook omits its routing details. The local runner is still
+        # registered during this hook and carries the actual successful provider.
+        module = sys.modules.get("astrbot.core.pipeline.process_stage.follow_up")
+        runner = getattr(module, "_ACTIVE_AGENT_RUNNERS", {}).get(turn.origin)
+        if not runner or runner.run_context is not run_context:
+            return
+        provider = runner.provider
+        override = (
+            runner.req.model if provider not in runner.fallback_providers else None
+        )
+        turn.provider_id = provider.meta().id
+        turn.model = override or provider.get_model()
 
     @filter.after_message_sent(priority=12000)
     async def reply_sent(self, event: AstrMessageEvent):
@@ -235,7 +259,8 @@ class YouLaiYouWang(Star):
         result = event.get_result()
         if (
             not turn
-            or not turn.ready
+            or not turn.provider_id
+            or not turn.model
             or turn.task
             or not self.current(turn)
             or event.get_extra("agent_user_aborted")
@@ -310,7 +335,10 @@ class YouLaiYouWang(Star):
         loop = asyncio.get_running_loop()
         try:
             for sent_count in range(self.pacing.max_follow_ups):
-                wait_range = self.pacing.wait_range(loop.time() - last_send)
+                now = loop.time()
+                wait_range = self.pacing.wait_range(
+                    now - last_send, now - turn.last_request
+                )
                 if not self.current(turn) or wait_range is None:
                     break
                 await asyncio.sleep(random.uniform(*wait_range))
@@ -333,10 +361,11 @@ class YouLaiYouWang(Star):
         self, turn, quiet_since, deadline, sent_count
     ) -> tuple[float, float] | None:
         origin = turn.origin
+        session = MessageSession.from_str(origin)
         loop = asyncio.get_running_loop()
         lease = None
         try:
-            async with asyncio.timeout_at(deadline) as window:
+            async with asyncio.timeout_at(deadline):
                 async with session_lock_manager.acquire_lock(origin):
                     view = await self.session_view(turn)
                 if not view or not self.current(turn):
@@ -356,11 +385,13 @@ class YouLaiYouWang(Star):
                 chance = self.companions.follow_up_probability(peers, origin)
                 if chance < 1.0 and random.random() >= chance:
                     return
-                provider = await self.context.get_current_chat_provider_id(origin)
                 if not self.current(turn):
                     return
+                turn.last_request = loop.time()
                 response = await self.context.llm_generate(
-                    chat_provider_id=provider,
+                    chat_provider_id=turn.provider_id,
+                    model=turn.model,
+                    conversation_id=turn.cid,
                     system_prompt=persona,
                     contexts=deepcopy(examples) + dialogue,
                     prompt=FOLLOW_UP,
@@ -377,33 +408,65 @@ class YouLaiYouWang(Star):
                 async with session_lock_manager.acquire_lock(origin):
                     if await self.session_view(turn) != view or not self.current(turn):
                         return
-                    if not self.companions.current(lease, peers, origin):
-                        return
-                    if loop.time() >= deadline:
-                        return
-                    # Finish delivery and history together if someone writes while the adapter is sending.
-                    window.reschedule(None)
-                    turn.sending = True
-                    if await self.context.send_message(
-                        origin, MessageChain().message(text)
-                    ):
-                        last_send = loop.time()
-                        sent_at = self.companions.sent(lease)
-                        messages.append({"role": "assistant", "content": text})
-                        await self.context.conversation_manager.update_conversation(
-                            origin, turn.cid, history=messages
-                        )
-                        return last_send, sent_at
-                return None
+                if not self.current(turn) or not self.companions.current(
+                    lease, peers, origin
+                ):
+                    return
+                if loop.time() >= deadline:
+                    return
+                platform = self.context.get_platform_inst(session.platform_id)
+                chain = MessageChain().message(text)
+                if not platform or not await send_follow_up(platform, session, chain):
+                    return
+                last_send = loop.time()
+                sent_at = self.companions.sent(lease)
+                turn.committing = True
+
+            await self.save_follow_up(turn, session, platform, chain, text)
+            return last_send, sent_at
         finally:
-            turn.sending = False
+            turn.committing = False
             self.companions.release(lease)
+
+    async def save_follow_up(self, turn, session, platform, chain, text):
+        origin = turn.origin
+        manager = self.context.conversation_manager
+        async with session_lock_manager.acquire_lock(origin):
+            if await manager.get_curr_conversation_id(origin) != turn.cid:
+                return
+            conversation = await manager.get_conversation(origin, turn.cid)
+            if not conversation:
+                return
+            history = json.loads(conversation.history or "[]")
+            history.append({"role": "assistant", "content": text})
+            await manager.update_conversation(origin, turn.cid, history=history)
+
+        settings = self.context.get_config(umo=origin).get("provider_ltm_settings", {})
+        if (
+            session.message_type == MessageType.GROUP_MESSAGE
+            and platform.meta().name != "webchat"
+            and settings.get("group_message_history_enable", False)
+        ):
+            try:
+                await self.context.message_history_manager.insert_message_chain(
+                    platform_id=session.platform_id,
+                    user_id=origin,
+                    message_chain=chain,
+                    role="bot",
+                    sender_id="bot",
+                    sender_name="bot",
+                    max_messages=max(
+                        1, int(settings.get("group_message_history_max_cnt", 700))
+                    ),
+                )
+            except Exception:
+                logger.exception("有来有往未能记录群聊发送历史")
 
     async def terminate(self):
         self.closing = True
         tasks = list(self.tasks.items())
         for task, turn in tasks:
-            if not turn.sending:
+            if not turn.committing:
                 task.cancel()
         await asyncio.gather(*(task for task, _ in tasks), return_exceptions=True)
         self.turns.clear()
