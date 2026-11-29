@@ -4,6 +4,34 @@
     "type": "bool",
     "default": true
   },
+  "pacing": {
+    "description": "主动接话节奏",
+    "type": "object",
+    "hint": "每次接话前，当前人格都会根据最近的对话自行决定是否继续。对方先开口或角色选择安静时，本轮续聊结束。",
+    "items": {
+      "max_wait_seconds": {
+        "description": "最长接话等待（秒）",
+        "type": "int",
+        "default": 300,
+        "slider": {"min": 5, "max": 1800, "step": 1},
+        "hint": "从普通回复发出开始计算，含随机等待和模型思考。连续接话共享同一个窗口，每发一条不会重新计时。"
+      },
+      "max_follow_ups": {
+        "description": "最多主动接话次数",
+        "type": "int",
+        "default": 3,
+        "slider": {"min": 0, "max": 10, "step": 1},
+        "hint": "对方未发新消息期间最多可以再发几条，不计普通回复。设为 0 关闭主动接话；角色可以随时停下。"
+      },
+      "min_gap_seconds": {
+        "description": "相邻发言的最短间隔（秒）",
+        "type": "int",
+        "default": 12,
+        "slider": {"min": 1, "max": 120, "step": 1},
+        "hint": "每次接话前至少等这么久，再在剩余时间里随机安排时机。剩余时间太短时，本轮结束。"
+      }
+    }
+  },
   "private_chats": {
     "description": "私聊中允许续聊",
     "type": "bool",

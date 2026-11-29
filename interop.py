@@ -85,7 +85,7 @@ class Companions:
             )
         return {key: value for key, value in values.items() if value}
 
-    def claim(self, peers, origin, opened):
+    def claim(self, peers, origin, quiet_since, time_left):
         if self.playing(peers, origin):
             return False
         state = getattr(self.context, "_w1_companion_v1", None) if peers else None
@@ -94,7 +94,7 @@ class Companions:
         now = time.monotonic()
         active = state["idle"]
         if (
-            state["last_sent"] >= opened
+            state["last_sent"] > quiet_since
             or any(
                 end > now
                 for owners in state["turns"].values()
@@ -107,7 +107,8 @@ class Companions:
             "token": uuid.uuid4().hex,
             "owner": ROLE,
             "revision": state["revision"],
-            "until": now + 300,
+            "last_sent": state["last_sent"],
+            "until": now + time_left,
         }
         state["idle"] = lease
         return state, lease
@@ -121,6 +122,7 @@ class Companions:
         return (
             state["idle"] is lease
             and state["revision"] == lease["revision"]
+            and state["last_sent"] == lease["last_sent"]
             and time.monotonic() < lease["until"]
         )
 
@@ -132,8 +134,9 @@ class Companions:
                 state["idle"] = None
 
     def sent(self, claim, peers, origin, text, persona):
+        sent_at = time.time()
         if claim:
-            claim[0]["last_sent"] = time.time()
+            claim[0]["last_sent"] = sent_at
         call(
             peers.get("self_amusement"),
             "companion_observe",
@@ -143,7 +146,8 @@ class Companions:
                 "kind": "initiative",
                 "origin": origin,
                 "id": uuid.uuid4().hex,
-                "time": time.time(),
+                "time": sent_at,
                 "data": {"text": text, "persona": persona},
             },
         )
+        return sent_at

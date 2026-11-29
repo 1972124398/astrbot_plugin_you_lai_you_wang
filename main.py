@@ -1,4 +1,4 @@
-"""有来有往 — one optional follow-up to a conversation that just paused."""
+"""有来有往 — let the current persona decide whether to keep talking."""
 
 import asyncio
 import json
@@ -22,14 +22,44 @@ from .interop import Companions
 NAME = "astrbot_plugin_you_lai_you_wang"
 TURN = NAME + ".turn"
 NORMAL_CHAT = NAME + ".normal_chat"
-WINDOW = 300
-MIN_DELAY = 12
-MAX_DELAY = 270
+FOLLOW_UP = """现在没有新的用户消息。你正在接着刚才那段真实交流，是否继续开口由你决定。
+根据自己的人格、当下的相处气氛和已经说过的话，判断此刻有没有真的想说的新内容。
+如果想开口，只输出你会发给对方的话，用你平时的语气。你刚才的发言对方已经看到了，不用再说一遍，也不要把自己的话当成对方的新消息。
+如果交流已经自然结束、对方需要留出回应的空间，或者你没有什么想说，只输出 WAIT。"""
 
-FOLLOW_UP = """这段聊天刚刚停了一会儿。现在没有新的用户消息，你可以自己决定要不要再开口。
-结合刚才的对话，像平时那样想一想：真的想说的话，就直接说要发给对方的内容；保持你自己的人格、语气和习惯。
-你可以补上刚想起的话，也可以继续安静。不要为了轮到你而说话，不要复述刚发过的话，也不要代替对方发言。
-如果现在没什么想说，或觉得等对方接话更自然，只输出 WAIT。"""
+
+@dataclass(frozen=True)
+class Pacing:
+    max_wait_seconds: int = 300
+    max_follow_ups: int = 3
+    min_gap_seconds: int = 12
+
+    @classmethod
+    def from_config(cls, config: AstrBotConfig):
+        values = config.get("pacing", {})
+        return cls(
+            max_wait_seconds=max(
+                5, min(1800, values.get("max_wait_seconds", cls.max_wait_seconds))
+            ),
+            max_follow_ups=max(
+                0, min(10, values.get("max_follow_ups", cls.max_follow_ups))
+            ),
+            min_gap_seconds=max(
+                1, min(120, values.get("min_gap_seconds", cls.min_gap_seconds))
+            ),
+        )
+
+    def wait_range(
+        self, time_left: float, sent_count: int
+    ) -> tuple[float, float] | None:
+        # Leave part of the window for inference and spread candidate times across it.
+        available = time_left * 0.8
+        if available < self.min_gap_seconds:
+            return None
+        latest = max(
+            self.min_gap_seconds, available / (self.max_follow_ups - sent_count)
+        )
+        return self.min_gap_seconds, latest
 
 
 @dataclass
@@ -112,13 +142,18 @@ class YouLaiYouWang(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
+        self.pacing = Pacing.from_config(config)
         self.turns = PendingChat.turns
         self.tasks: dict[asyncio.Task, Turn] = {}
         self.companions = Companions(context, config)
         self.closing = False
 
     def allowed(self, origin: str) -> bool:
-        if self.closing or not self.config.get("enabled", True):
+        if (
+            self.closing
+            or not self.config.get("enabled", True)
+            or not self.pacing.max_follow_ups
+        ):
             return False
         message_type = origin.split(":", 2)[1]
         if message_type == MessageType.FRIEND_MESSAGE.value:
@@ -211,8 +246,8 @@ class YouLaiYouWang(Star):
         ):
             return
         opened = time.time()
-        deadline = asyncio.get_running_loop().time() + WINDOW
-        turn.task = asyncio.create_task(self.follow_up(turn, opened, deadline))
+        deadline = asyncio.get_running_loop().time() + self.pacing.max_wait_seconds
+        turn.task = asyncio.create_task(self.continue_chat(turn, opened, deadline))
         self.tasks[turn.task] = turn
         turn.task.add_done_callback(self.tasks.pop)
 
@@ -269,12 +304,36 @@ class YouLaiYouWang(Star):
         )
         return conversation.history or "[]", prompt
 
-    async def follow_up(self, turn, opened, deadline):
+    async def continue_chat(self, turn, quiet_since, deadline):
+        loop = asyncio.get_running_loop()
+        try:
+            for sent_count in range(self.pacing.max_follow_ups):
+                wait_range = self.pacing.wait_range(deadline - loop.time(), sent_count)
+                if not self.current(turn) or wait_range is None:
+                    break
+                await asyncio.sleep(random.uniform(*wait_range))
+                sent_at = await self.consider_reply(
+                    turn, quiet_since, deadline, sent_count
+                )
+                if sent_at is None:
+                    break
+                quiet_since = sent_at
+        except TimeoutError:
+            pass
+        except Exception as error:
+            logger.warning(f"有来有往本次续聊未能完成：{error}")
+        finally:
+            if self.turns.get(turn.channel) is turn:
+                self.turns.pop(turn.channel, None)
+
+    async def consider_reply(
+        self, turn, quiet_since, deadline, sent_count
+    ) -> float | None:
         origin = turn.origin
+        loop = asyncio.get_running_loop()
         lease = None
         try:
             async with asyncio.timeout_at(deadline) as window:
-                await asyncio.sleep(random.uniform(MIN_DELAY, MAX_DELAY))
                 async with session_lock_manager.acquire_lock(origin):
                     view = await self.session_view(turn)
                 if not view or not self.current(turn):
@@ -286,13 +345,18 @@ class YouLaiYouWang(Star):
                     return
 
                 peers = await self.companions.peers(origin)
-                lease = self.companions.claim(peers, origin, opened)
+                lease = self.companions.claim(
+                    peers, origin, quiet_since, deadline - loop.time()
+                )
                 if lease is False or not self.current(turn):
                     return
                 background = self.companions.background(
                     peers, origin, turn.persona_id, turn.sender
                 )
-                prompt = "聊天暂歇。如果你还想和对方说点什么，现在可以开口。"
+                elapsed = max(0, round(time.time() - quiet_since))
+                prompt = f"聊天暂歇了约 {elapsed} 秒。"
+                if sent_count:
+                    prompt += f"在正常回复之后，你已经主动接话 {sent_count} 次，对方还没发新消息。"
                 if background:
                     prompt += "\n与刚才这段聊天有关时，可参考以下背景：\n" + json.dumps(
                         background, ensure_ascii=False
@@ -319,7 +383,7 @@ class YouLaiYouWang(Star):
                         return
                     if not self.companions.current(lease, peers, origin):
                         return
-                    if asyncio.get_running_loop().time() >= deadline:
+                    if loop.time() >= deadline:
                         return
                     # Finish delivery and history together if someone writes while the adapter is sending.
                     window.reschedule(None)
@@ -327,21 +391,18 @@ class YouLaiYouWang(Star):
                     if await self.context.send_message(
                         origin, MessageChain().message(text)
                     ):
-                        self.companions.sent(
+                        sent_at = self.companions.sent(
                             lease, peers, origin, text, turn.persona_id
                         )
                         messages.append({"role": "assistant", "content": text})
                         await self.context.conversation_manager.update_conversation(
                             origin, turn.cid, history=messages
                         )
-        except TimeoutError:
-            pass
-        except Exception as error:
-            logger.warning(f"有来有往本次续聊未能完成：{error}")
+                        return sent_at
+                return None
         finally:
+            turn.sending = False
             self.companions.release(lease)
-            if self.turns.get(turn.channel) is turn:
-                self.turns.pop(turn.channel, None)
 
     async def terminate(self):
         self.closing = True
