@@ -4,6 +4,7 @@ import asyncio
 import json
 import random
 import time
+from copy import deepcopy
 from dataclasses import dataclass
 from weakref import WeakValueDictionary
 
@@ -22,10 +23,7 @@ from .interop import Companions
 NAME = "astrbot_plugin_you_lai_you_wang"
 TURN = NAME + ".turn"
 NORMAL_CHAT = NAME + ".normal_chat"
-FOLLOW_UP = """现在没有新的用户消息。你正在接着刚才那段真实交流，是否继续开口由你决定。
-根据自己的人格、当下的相处气氛和已经说过的话，判断此刻有没有真的想说的新内容。
-如果想开口，只输出你会发给对方的话，用你平时的语气。你刚才的发言对方已经看到了，不用再说一遍，也不要把自己的话当成对方的新消息。
-如果交流已经自然结束、对方需要留出回应的空间，或者你没有什么想说，只输出 WAIT。"""
+FOLLOW_UP = "【续聊】对方还没有发新消息。想接着说就直接说，否则只输出 WAIT。"
 
 
 @dataclass(frozen=True)
@@ -68,7 +66,7 @@ class Turn:
     channel: tuple[str, str]
     cid: str
     persona_id: str | None
-    sender: str
+    use_default_prompt: bool
     ready: bool = False
     task: asyncio.Task | None = None
     sending: bool = False
@@ -107,7 +105,17 @@ class PendingChat(filter.CustomFilter):
     turns: WeakValueDictionary[tuple[str, str], Turn] = WeakValueDictionary()
 
     def filter(self, event: AstrMessageEvent, cfg: AstrBotConfig) -> bool:
-        return channel_of(event) in self.turns and human_message(event)
+        channel = channel_of(event)
+        if channel in self.turns and human_message(event):
+            self.cancel(channel)
+        # Activating a listener here would also wake unaddressed group messages.
+        return False
+
+    @classmethod
+    def cancel(cls, channel):
+        turn = cls.turns.pop(channel, None)
+        if turn and turn.task and not turn.sending:
+            turn.task.cancel()
 
 
 def recent_dialogue(history: list[dict]) -> list[dict]:
@@ -134,7 +142,7 @@ def recent_dialogue(history: list[dict]) -> list[dict]:
                 "<codex_task_event>" in content or "【Codex 桥接后台事件" in content
             )
         if not task_report:
-            messages.append({"role": role, "content": content[-1500:]})
+            messages.append({"role": role, "content": content})
     return messages[-12:]
 
 
@@ -163,18 +171,13 @@ class YouLaiYouWang(Star):
             and origin in self.config.get("group_targets", [])
         )
 
-    def cancel_turn(self, channel):
-        turn = self.turns.pop(channel, None)
-        if turn and turn.task and not turn.sending:
-            turn.task.cancel()
-
     @filter.custom_filter(PendingChat)
     @filter.event_message_type(
         filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE,
         priority=12000,
     )
     async def human_activity(self, event: AstrMessageEvent):
-        self.cancel_turn(channel_of(event))
+        """PendingChat observes activity during wake filtering."""
 
     @filter.on_waiting_llm_request(priority=12000)
     async def mark_normal_chat(self, event: AstrMessageEvent):
@@ -196,13 +199,13 @@ class YouLaiYouWang(Star):
         ):
             return
         channel = channel_of(event)
-        self.cancel_turn(channel)
+        PendingChat.cancel(channel)
         turn = Turn(
             origin,
             channel,
             request.conversation.cid,
             event.get_extra("_trace_persona_id"),
-            event.get_sender_id(),
+            event.get_extra("enable_default_system_prompt") is not False,
         )
         self.turns[channel] = turn
         event.set_extra(TURN, turn)
@@ -299,10 +302,11 @@ class YouLaiYouWang(Star):
             return None
         prompt = (
             CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT
-            if special
+            if special and turn.use_default_prompt
             else (persona or {}).get("prompt", "")
         )
-        return conversation.history or "[]", prompt
+        examples = (persona or {}).get("_begin_dialogs_processed") or []
+        return conversation.history or "[]", prompt, examples
 
     async def continue_chat(self, turn, quiet_since, deadline):
         loop = asyncio.get_running_loop()
@@ -312,9 +316,7 @@ class YouLaiYouWang(Star):
                 if not self.current(turn) or wait_range is None:
                     break
                 await asyncio.sleep(random.uniform(*wait_range))
-                sent_at = await self.consider_reply(
-                    turn, quiet_since, deadline, sent_count
-                )
+                sent_at = await self.consider_reply(turn, quiet_since, deadline)
                 if sent_at is None:
                     break
                 quiet_since = sent_at
@@ -326,9 +328,7 @@ class YouLaiYouWang(Star):
             if self.turns.get(turn.channel) is turn:
                 self.turns.pop(turn.channel, None)
 
-    async def consider_reply(
-        self, turn, quiet_since, deadline, sent_count
-    ) -> float | None:
+    async def consider_reply(self, turn, quiet_since, deadline) -> float | None:
         origin = turn.origin
         loop = asyncio.get_running_loop()
         lease = None
@@ -338,7 +338,7 @@ class YouLaiYouWang(Star):
                     view = await self.session_view(turn)
                 if not view or not self.current(turn):
                     return
-                history, persona = view
+                history, persona, examples = view
                 messages = json.loads(history)
                 dialogue = recent_dialogue(messages)
                 if not dialogue or dialogue[-1]["role"] != "assistant":
@@ -350,31 +350,21 @@ class YouLaiYouWang(Star):
                 )
                 if lease is False or not self.current(turn):
                     return
-                background = self.companions.background(
-                    peers, origin, turn.persona_id, turn.sender
-                )
-                elapsed = max(0, round(time.time() - quiet_since))
-                prompt = f"聊天暂歇了约 {elapsed} 秒。"
-                if sent_count:
-                    prompt += f"在正常回复之后，你已经主动接话 {sent_count} 次，对方还没发新消息。"
-                if background:
-                    prompt += "\n与刚才这段聊天有关时，可参考以下背景：\n" + json.dumps(
-                        background, ensure_ascii=False
-                    )
                 provider = await self.context.get_current_chat_provider_id(origin)
                 if not self.current(turn):
                     return
                 response = await self.context.llm_generate(
                     chat_provider_id=provider,
-                    system_prompt=f"{persona}\n\n{FOLLOW_UP}".strip(),
-                    contexts=dialogue,
-                    prompt=prompt,
+                    system_prompt=persona,
+                    contexts=deepcopy(examples) + dialogue,
+                    prompt=FOLLOW_UP,
                 )
-                text = response.completion_text.strip()
+                text = response.completion_text
+                candidate = text.strip()
                 if (
                     response.role != "assistant"
-                    or not text
-                    or text.strip("`'\"。.!！").upper() == "WAIT"
+                    or not candidate
+                    or candidate.strip("`'\"。.!！").upper() == "WAIT"
                 ):
                     return
 
@@ -391,9 +381,7 @@ class YouLaiYouWang(Star):
                     if await self.context.send_message(
                         origin, MessageChain().message(text)
                     ):
-                        sent_at = self.companions.sent(
-                            lease, peers, origin, text, turn.persona_id
-                        )
+                        sent_at = self.companions.sent(lease)
                         messages.append({"role": "assistant", "content": text})
                         await self.context.conversation_manager.update_conversation(
                             origin, turn.cid, history=messages

@@ -6,24 +6,12 @@ import uuid
 from astrbot.core.star.session_plugin_manager import SessionPluginManager
 
 ROLES = (
-    "short_term_mood",
     "self_cognition",
     "self_amusement",
     "daily_routine",
     "play_together",
 )
 ROLE = "you_lai_you_wang"
-
-
-def call(peer, method, *args, **kwargs):
-    hook = getattr(peer, method, None)
-    if hook:
-        try:
-            return hook(*args, **kwargs)
-        except Exception:
-            # Optional peers can be reloading or expose a different interface version.
-            pass
-    return {}
 
 
 class Companions:
@@ -56,34 +44,15 @@ class Companions:
 
     @staticmethod
     def playing(peers, origin):
-        snapshot = call(peers.get("play_together"), "companion_snapshot", origin) or {}
+        snapshot_for = getattr(peers.get("play_together"), "companion_snapshot", None)
+        if not snapshot_for:
+            return False
+        try:
+            snapshot = snapshot_for(origin) or {}
+        except Exception:
+            return False
         game = snapshot.get("current_game") or {}
         return game.get("phase") in {"invite", "playing", "ending"}
-
-    def background(self, peers, origin, persona, sender):
-        values = {
-            "此刻的心境": call(
-                peers.get("short_term_mood"), "companion_snapshot", origin
-            ),
-            "你记得的相处背景": call(
-                peers.get("self_cognition"),
-                "companion_snapshot",
-                origin,
-                persona=persona or "default",
-            ),
-            "这段相处的气氛": call(
-                peers.get("self_amusement"), "companion_snapshot", origin
-            ),
-        }
-        if ":FriendMessage:" in origin:
-            values["对方平时的作息线索"] = call(
-                peers.get("daily_routine"),
-                "companion_timing",
-                origin,
-                sender=sender,
-                persona=persona or "default",
-            )
-        return {key: value for key, value in values.items() if value}
 
     def claim(self, peers, origin, quiet_since, time_left):
         if self.playing(peers, origin):
@@ -133,21 +102,9 @@ class Companions:
             if state["idle"] is lease:
                 state["idle"] = None
 
-    def sent(self, claim, peers, origin, text, persona):
+    @staticmethod
+    def sent(claim):
         sent_at = time.time()
         if claim:
             claim[0]["last_sent"] = sent_at
-        call(
-            peers.get("self_amusement"),
-            "companion_observe",
-            {
-                "version": 1,
-                "source": ROLE,
-                "kind": "initiative",
-                "origin": origin,
-                "id": uuid.uuid4().hex,
-                "time": sent_at,
-                "data": {"text": text, "persona": persona},
-            },
-        )
         return sent_at
