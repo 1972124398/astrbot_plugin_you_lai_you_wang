@@ -1,0 +1,25 @@
+{
+  "enabled": {
+    "description": "启用有来有往",
+    "type": "bool",
+    "default": true
+  },
+  "private_chats": {
+    "description": "私聊中允许续聊",
+    "type": "bool",
+    "default": true
+  },
+  "group_targets": {
+    "description": "允许续聊的群聊",
+    "type": "list",
+    "_special": "umo",
+    "default": [],
+    "hint": "选择要启用的群聊，留空则群聊不主动续聊。"
+  },
+  "interop_enabled": {
+    "description": "联动已启用的陪伴插件",
+    "type": "bool",
+    "default": true,
+    "hint": "参考已安装插件的心境、相处记忆和作息，并与游戏和后台主动发言错开。"
+  }
+}

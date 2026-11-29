@@ -1,0 +1,8 @@
+name: astrbot_plugin_you_lai_you_wang
+display_name: 有来有往
+short_desc: 聊天稍歇后，给当前人格一次自然续聊的机会。
+desc: 正常回复后五分钟内随机出现一次续聊机会。当前人格决定是否开口以及说什么，可独立运行，也可与陪伴插件联动。
+version: 0.1.0
+author: W1
+repo: https://github.com/1972124398/astrbot_plugin_you_lai_you_wang
+astrbot_version: ">=4.29.4,<5"
