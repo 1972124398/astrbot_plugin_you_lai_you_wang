@@ -47,17 +47,13 @@ class Pacing:
             ),
         )
 
-    def wait_range(
-        self, time_left: float, sent_count: int
-    ) -> tuple[float, float] | None:
-        # Leave part of the window for inference and spread candidate times across it.
-        available = time_left * 0.8
-        if available < self.min_gap_seconds:
+    def wait_range(self, elapsed: float) -> tuple[float, float] | None:
+        earliest = max(0.0, self.min_gap_seconds - elapsed)
+        # Leave part of each interval for the model.
+        latest = (self.max_wait_seconds - elapsed) * 0.8
+        if latest < earliest:
             return None
-        latest = max(
-            self.min_gap_seconds, available / (self.max_follow_ups - sent_count)
-        )
-        return self.min_gap_seconds, latest
+        return earliest, latest
 
 
 @dataclass
@@ -118,7 +114,7 @@ class PendingChat(filter.CustomFilter):
             turn.task.cancel()
 
 
-def recent_dialogue(history: list[dict]) -> list[dict]:
+def recent_dialogue(history: list[dict], follow_ups_sent: int) -> list[dict]:
     messages, task_report = [], False
     for item in history:
         role = item.get("role")
@@ -143,7 +139,8 @@ def recent_dialogue(history: list[dict]) -> list[dict]:
             )
         if not task_report:
             messages.append({"role": role, "content": content})
-    return messages[-12:]
+    # Keep the same dialogue prefix as this sequence gains new assistant messages.
+    return messages[-(12 + follow_ups_sent) :]
 
 
 class YouLaiYouWang(Star):
@@ -224,11 +221,11 @@ class YouLaiYouWang(Star):
                 and not event.get_extra("agent_stop_requested")
             )
 
-    @filter.after_message_sent(priority=-1200)
+    @filter.after_message_sent(priority=12000)
     async def reply_sent(self, event: AstrMessageEvent):
         self.schedule(event, ResultContentType.LLM_RESULT)
 
-    @filter.on_decorating_result(priority=-1200)
+    @filter.on_decorating_result(priority=12000)
     async def stream_finished(self, event: AstrMessageEvent):
         # AstrBot has already delivered native streams at STREAMING_FINISH.
         self.schedule(event, ResultContentType.STREAMING_FINISH)
@@ -248,9 +245,10 @@ class YouLaiYouWang(Star):
             or not event._has_send_oper
         ):
             return
-        opened = time.time()
-        deadline = asyncio.get_running_loop().time() + self.pacing.max_wait_seconds
-        turn.task = asyncio.create_task(self.continue_chat(turn, opened, deadline))
+        last_send = asyncio.get_running_loop().time()
+        turn.task = asyncio.create_task(
+            self.continue_chat(turn, last_send, time.time())
+        )
         self.tasks[turn.task] = turn
         turn.task.add_done_callback(self.tasks.pop)
 
@@ -308,18 +306,21 @@ class YouLaiYouWang(Star):
         examples = (persona or {}).get("_begin_dialogs_processed") or []
         return conversation.history or "[]", prompt, examples
 
-    async def continue_chat(self, turn, quiet_since, deadline):
+    async def continue_chat(self, turn, last_send, quiet_since):
         loop = asyncio.get_running_loop()
         try:
             for sent_count in range(self.pacing.max_follow_ups):
-                wait_range = self.pacing.wait_range(deadline - loop.time(), sent_count)
+                wait_range = self.pacing.wait_range(loop.time() - last_send)
                 if not self.current(turn) or wait_range is None:
                     break
                 await asyncio.sleep(random.uniform(*wait_range))
-                sent_at = await self.consider_reply(turn, quiet_since, deadline)
-                if sent_at is None:
+                deadline = last_send + self.pacing.max_wait_seconds
+                sent = await self.consider_reply(
+                    turn, quiet_since, deadline, sent_count
+                )
+                if sent is None:
                     break
-                quiet_since = sent_at
+                last_send, quiet_since = sent
         except TimeoutError:
             pass
         except Exception as error:
@@ -328,7 +329,9 @@ class YouLaiYouWang(Star):
             if self.turns.get(turn.channel) is turn:
                 self.turns.pop(turn.channel, None)
 
-    async def consider_reply(self, turn, quiet_since, deadline) -> float | None:
+    async def consider_reply(
+        self, turn, quiet_since, deadline, sent_count
+    ) -> tuple[float, float] | None:
         origin = turn.origin
         loop = asyncio.get_running_loop()
         lease = None
@@ -340,7 +343,7 @@ class YouLaiYouWang(Star):
                     return
                 history, persona, examples = view
                 messages = json.loads(history)
-                dialogue = recent_dialogue(messages)
+                dialogue = recent_dialogue(messages, sent_count)
                 if not dialogue or dialogue[-1]["role"] != "assistant":
                     return
 
@@ -381,12 +384,13 @@ class YouLaiYouWang(Star):
                     if await self.context.send_message(
                         origin, MessageChain().message(text)
                     ):
+                        last_send = loop.time()
                         sent_at = self.companions.sent(lease)
                         messages.append({"role": "assistant", "content": text})
                         await self.context.conversation_manager.update_conversation(
                             origin, turn.cid, history=messages
                         )
-                        return sent_at
+                        return last_send, sent_at
                 return None
         finally:
             turn.sending = False

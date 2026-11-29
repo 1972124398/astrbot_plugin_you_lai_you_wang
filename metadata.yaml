@@ -1,8 +1,8 @@
 name: astrbot_plugin_you_lai_you_wang
 display_name: 有来有往
-short_desc: 普通回复后，允许当前人格在短时间内继续接话。
-desc: 沿用当前会话的模型与人格，由 AI 自己决定要不要再发几条。等待时间、条数和间隔可配置，可与陪伴插件错开发言。
-version: 0.2.1
+short_desc: 让 AI 在普通回复后自行续聊，相邻发言分别计时。
+desc: 沿用当前会话的模型和人格，由 AI 自己决定要不要再发几条。可设置相邻发言的间隔和最多续聊次数，也可与陪伴插件错开发言。
+version: 0.3.0
 author: W1
 repo: https://github.com/1972124398/astrbot_plugin_you_lai_you_wang
 astrbot_version: ">=4.29.4,<5"
