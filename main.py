@@ -276,6 +276,22 @@ class YouLaiYouWang(Star):
         )
         self.tasks[turn.task] = turn
         turn.task.add_done_callback(self.tasks.pop)
+        self.notify_memory("companion_follow_up_started", event, turn.task)
+
+    def notify_memory(self, method, *args):
+        if not self.config.get("interop_enabled", True):
+            return
+        try:
+            star = self.context.get_registered_star(
+                "astrbot_plugin_short_term_memory_share"
+            )
+            callback = (
+                getattr(star.star_cls, method, None) if star and star.activated else None
+            )
+            if callable(callback):
+                callback(*args)
+        except Exception as error:  # noqa: BLE001
+            logger.warning("有来有往未能同步续聊状态（%s）", type(error).__name__)
 
     def current(self, turn):
         return self.turns.get(turn.channel) is turn and self.allowed(turn.origin)
@@ -421,6 +437,9 @@ class YouLaiYouWang(Star):
                 last_send = loop.time()
                 sent_at = self.companions.sent(lease)
                 turn.committing = True
+                self.notify_memory(
+                    "companion_follow_up_sent", origin, asyncio.current_task(), text
+                )
 
             await self.save_follow_up(turn, session, platform, chain, text)
             return last_send, sent_at
