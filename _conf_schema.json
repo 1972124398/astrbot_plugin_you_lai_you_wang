@@ -50,6 +50,12 @@
     "default": true,
     "hint": "与游戏和其他后台发言错开，有短期共享情绪时按下方设置调整接话概率。"
   },
+  "link_literary_arts": {
+    "type": "bool",
+    "default": true,
+    "description": "给作品和朗读留出停顿",
+    "hint": "文学艺术送达画、音乐、小说或小屋入口的这一轮先留点空白，等对方接上再按平常节奏续聊。"
+  },
   "mood_influence_percent": {
     "description": "短期情绪对接话概率的影响强度（%）",
     "type": "int",

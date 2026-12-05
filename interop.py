@@ -10,6 +10,7 @@ TIMING_ROLES = (
     "self_amusement",
     "daily_routine",
     "play_together",
+    "literary_arts",
 )
 ROLE = "you_lai_you_wang"
 MOOD_ROLE = "short_term_mood"

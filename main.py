@@ -255,6 +255,17 @@ class YouLaiYouWang(Star):
         self.schedule(event, ResultContentType.STREAMING_FINISH)
 
     def schedule(self, event, result_type):
+        art = event.get_extra("literary_arts.delivered")
+        if (
+            self.config.get("interop_enabled", True)
+            and self.config.get("link_literary_arts", True)
+            and isinstance(art, dict)
+            and art.get("version") == 1
+            and {"paint", "music", "novel", "read", "room"}.intersection(
+                art.get("kinds", [art.get("kind")])
+            )
+        ):
+            return
         turn = event.get_extra(TURN)
         result = event.get_result()
         if (
