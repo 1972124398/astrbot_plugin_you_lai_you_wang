@@ -3,7 +3,10 @@
 import time
 import uuid
 
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
+try:
+    from astrbot.core.star.session_plugin_manager import SessionPluginManager
+except ModuleNotFoundError:
+    SessionPluginManager = None
 
 TIMING_ROLES = (
     "self_cognition",
@@ -42,7 +45,9 @@ class Companions:
     async def peers(self, origin):
         if not self.config.get("interop_enabled", True):
             return {}
-        allowed = self.context.get_config(umo=origin).get("plugin_set", ["*"])
+        config = self.context.get_config(umo=origin)
+        allowed = config.get("plugin_set", ["*"])
+        disabled = config.get("disabled_plugins", [])
         roles = (*TIMING_ROLES, MOOD_ROLE) if self.mood_influence else TIMING_ROLES
         peers = {}
         for role in roles:
@@ -56,10 +61,9 @@ class Companions:
                 "interop_enabled", True
             ):
                 continue
-            if (
-                "*" in allowed or name in allowed
-            ) and await SessionPluginManager.is_plugin_enabled_for_session(
-                origin, name
+            if name not in disabled and ("*" in allowed or name in allowed) and (
+                SessionPluginManager is None
+                or await SessionPluginManager.is_plugin_enabled_for_session(origin, name)
             ):
                 peers[role] = peer
         return peers

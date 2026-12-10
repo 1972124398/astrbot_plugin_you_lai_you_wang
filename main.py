@@ -3,6 +3,7 @@
 import asyncio
 import json
 import random
+import re
 import sys
 import time
 from copy import deepcopy
@@ -14,19 +15,31 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, ResultContentType,
 from astrbot.api.platform import MessageType
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star
-from astrbot.core.astr_main_agent_resources import CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT
 from astrbot.core.platform.message_session import MessageSession
-from astrbot.core.star.session_llm_manager import SessionServiceManager
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
 from astrbot.core.utils.session_lock import session_lock_manager
 
 from .delivery import send_follow_up
-from .interop import Companions
+from .interop import Companions, SessionPluginManager
+
+try:
+    from astrbot.core.astr_agent_runtime.main_agent.persona import CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT
+except ModuleNotFoundError:
+    from astrbot.core.astr_main_agent_resources import CHATUI_SPECIAL_DEFAULT_PERSONA_PROMPT
+
+try:
+    from astrbot.core.star.session_llm_manager import SessionServiceManager
+except ModuleNotFoundError:
+    SessionServiceManager = None
 
 NAME = "astrbot_plugin_you_lai_you_wang"
 TURN = NAME + ".turn"
 NORMAL_CHAT = NAME + ".normal_chat"
-FOLLOW_UP = "【续聊】对方还没有发新消息。想接着说就直接说，否则只输出 WAIT。"
+FOLLOW_UP = (
+    "【续聊】对方还没有发新消息。只有这一轮确实还有值得自然补上的内容时才开口，"
+    "例如漏掉的重点、顺着原话冒出的一点新联想。已经说清或该等对方接话时只输出 WAIT。"
+    "不要重复上一条或催人回复。"
+)
+MERGE_NOTES = re.compile(r"\[reply_merge:thought:([0-9a-f]{8})\]\n.*?\n\[/reply_merge:thought:\1\]", re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -75,6 +88,7 @@ class Turn:
     model: str = ""
     task: asyncio.Task | None = None
     committing: bool = False
+    merged_human: str = ""
 
 
 def human_message(event: AstrMessageEvent) -> bool:
@@ -138,11 +152,12 @@ def recent_dialogue(history: list[dict], follow_ups_sent: int) -> list[dict]:
             content = "\n".join(
                 part.get("text", "")
                 for part in content
-                if part.get("type") == "text" and not part.get("_no_save")
+                if isinstance(part, dict) and part.get("type") == "text" and not part.get("_no_save")
             )
         if not isinstance(content, str) or not content.strip():
             continue
         if role == "user":
+            content = MERGE_NOTES.sub("", content).strip()
             task_report = (
                 "<codex_task_event>" in content or "【Codex 桥接后台事件" in content
             )
@@ -191,6 +206,23 @@ class YouLaiYouWang(Star):
         if event.get_extra("provider_request") is None and human_message(event):
             event.set_extra(NORMAL_CHAT, True)
 
+    async def session_enabled(self, origin):
+        config = self.context.get_config(umo=origin)
+        plugins = config.get("plugin_set", ["*"])
+        if (not ("*" in plugins or NAME in plugins) or NAME in config.get("disabled_plugins", [])
+                or not config.get("provider_settings", {}).get("enable", True)):
+            return False
+        blocked = config.get("platform_settings", {}).get("id_blacklist") or []
+        channel = origin.split(":", 2)[-1]
+        if origin in blocked or channel in blocked:
+            return False
+        if SessionPluginManager is not None and not await SessionPluginManager.is_plugin_enabled_for_session(origin, NAME):
+            return False
+        return SessionServiceManager is None or (
+            await SessionServiceManager.is_session_enabled(origin)
+            and await SessionServiceManager.is_llm_enabled_for_session(origin)
+        )
+
     @filter.on_llm_request(priority=-1200)
     async def mark_turn(self, event: AstrMessageEvent, request: ProviderRequest):
         origin = event.unified_msg_origin
@@ -199,9 +231,7 @@ class YouLaiYouWang(Star):
             or not event.platform_meta.support_proactive_message
             or not request.conversation
             or not event.get_extra(NORMAL_CHAT)
-            or not await SessionPluginManager.is_plugin_enabled_for_session(
-                origin, NAME
-            )
+            or not await self.session_enabled(origin)
         ):
             return
         channel = channel_of(event)
@@ -213,6 +243,7 @@ class YouLaiYouWang(Star):
             event.get_extra("_trace_persona_id"),
             event.get_extra("enable_default_system_prompt") is not False,
             asyncio.get_running_loop().time(),
+            merged_human=(event.get_extra("san_si_er_xing.merged_dialogue.v1") or {}).get("text", ""),
         )
         self.turns[channel] = turn
         event.set_extra(TURN, turn)
@@ -230,20 +261,29 @@ class YouLaiYouWang(Star):
             or response.tools_call_name
             or event.is_stopped()
             or event.get_extra("agent_stop_requested")
+            or event.get_extra("san_si_er_xing.superseded")
         ):
             return
         # The agent hook omits its routing details. The local runner is still
         # registered during this hook and carries the actual successful provider.
         module = sys.modules.get("astrbot.core.pipeline.process_stage.follow_up")
         runner = getattr(module, "_ACTIVE_AGENT_RUNNERS", {}).get(turn.origin)
-        if not runner or runner.run_context is not run_context:
+        if runner and runner.run_context is run_context:
+            provider = runner.provider
+            override = runner.req.model if provider not in runner.fallback_providers else None
+        elif SessionServiceManager is None:
+            agent = getattr(run_context, "context", None)
+            if getattr(agent, "event", None) is not event:
+                return
+            selected = event.get_extra("selected_provider")
+            provider = (self.context.get_provider_by_id(selected) if selected
+                        else await self.context.get_using_provider_async(umo=turn.origin))
+            override = None
+        else:
             return
-        provider = runner.provider
-        override = (
-            runner.req.model if provider not in runner.fallback_providers else None
-        )
-        turn.provider_id = provider.meta().id
-        turn.model = override or provider.get_model()
+        if provider:
+            turn.provider_id = provider.meta().id
+            turn.model = override or provider.get_model()
 
     @filter.after_message_sent(priority=12000)
     async def reply_sent(self, event: AstrMessageEvent):
@@ -282,9 +322,7 @@ class YouLaiYouWang(Star):
         ):
             return
         last_send = asyncio.get_running_loop().time()
-        turn.task = asyncio.create_task(
-            self.continue_chat(turn, last_send, time.time())
-        )
+        turn.task = asyncio.create_task(self.continue_chat(turn, last_send, time.time(), event))
         self.tasks[turn.task] = turn
         turn.task.add_done_callback(self.tasks.pop)
         self.notify_memory("companion_follow_up_started", event, turn.task)
@@ -312,17 +350,7 @@ class YouLaiYouWang(Star):
         if not self.current(turn):
             return None
         config = self.context.get_config(umo=origin)
-        provider_settings = config.get("provider_settings", {})
-        plugin_set = config.get("plugin_set", ["*"])
-        if (
-            not ("*" in plugin_set or NAME in plugin_set)
-            or not provider_settings.get("enable", True)
-            or not await SessionPluginManager.is_plugin_enabled_for_session(
-                origin, NAME
-            )
-            or not await SessionServiceManager.is_session_enabled(origin)
-            or not await SessionServiceManager.is_llm_enabled_for_session(origin)
-        ):
+        if not await self.session_enabled(origin):
             return None
 
         manager = self.context.conversation_manager
@@ -337,17 +365,16 @@ class YouLaiYouWang(Star):
         ):
             return None
 
-        (
-            persona_id,
-            persona,
-            _,
-            special,
-        ) = await self.context.persona_manager.resolve_selected_persona(
-            umo=origin,
-            conversation_persona_id=conversation.persona_id,
-            platform_name=platform.meta().name,
-            provider_settings=provider_settings,
-        )
+        resolve = self.context.persona_manager.resolve_selected_persona
+        if "agent" in config:
+            persona_id, persona, special = await resolve(umo=origin, platform_name=platform.meta().name)
+        else:
+            persona_id, persona, _, special = await resolve(
+                umo=origin,
+                conversation_persona_id=conversation.persona_id,
+                platform_name=platform.meta().name,
+                provider_settings=config.get("provider_settings", {}),
+            )
         if persona_id != turn.persona_id:
             return None
         prompt = (
@@ -358,7 +385,7 @@ class YouLaiYouWang(Star):
         examples = (persona or {}).get("_begin_dialogs_processed") or []
         return conversation.history or "[]", prompt, examples
 
-    async def continue_chat(self, turn, last_send, quiet_since):
+    async def continue_chat(self, turn, last_send, quiet_since, event):
         loop = asyncio.get_running_loop()
         try:
             for sent_count in range(self.pacing.max_follow_ups):
@@ -370,6 +397,11 @@ class YouLaiYouWang(Star):
                     break
                 await asyncio.sleep(random.uniform(*wait_range))
                 deadline = last_send + self.pacing.max_wait_seconds
+                if sent_count == 0 and self.config.get("interop_enabled", True):
+                    sticker = event.get_extra("active_sticker.expression_task")
+                    if sticker and not sticker.done():
+                        async with asyncio.timeout_at(deadline):
+                            await asyncio.gather(asyncio.shield(sticker), return_exceptions=True)
                 sent = await self.consider_reply(
                     turn, quiet_since, deadline, sent_count
                 )
@@ -402,6 +434,12 @@ class YouLaiYouWang(Star):
                 dialogue = recent_dialogue(messages, sent_count)
                 if not dialogue or dialogue[-1]["role"] != "assistant":
                     return
+
+                if turn.merged_human:
+                    for message in reversed(dialogue):
+                        if message["role"] == "user":
+                            message["content"] = turn.merged_human[-6000:]
+                            break
 
                 peers = await self.companions.peers(origin)
                 lease = self.companions.claim(
